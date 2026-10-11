@@ -38,7 +38,22 @@ jobs:
 
       - name: Resolve version & compute tags
         id: tags
+        # `${{ ... }}` is substituted into the script as raw text BEFORE bash
+        # parses it, so any context value that lands in a `run:` body is code,
+        # not data. Branch names are attacker-chosen and git permits `$`, a
+        # backtick, `;`, `|` and `&&` in a refname — so `${{ github.ref }}`
+        # inline meant a branch called `rc/x$(...)` executed on this runner,
+        # which holds the Harbor push credentials. Passing the values through
+        # `env:` makes bash read them as ordinary strings.
+        #
+        # Rule for this file: nothing from the `github` or `inputs` contexts may
+        # appear inside a `run:` body. Add it here instead.
+        env:
+          REF: ${{ github.ref }}
+          REPO_NAME: ${{ github.event.repository.name }}
         run: |
+          set -euo pipefail
+
           # --- resolve version from project metadata, fall back to short SHA ---
           VERSION=""
           if [ -f "package.json" ]; then
@@ -53,8 +68,7 @@ jobs:
           [ -n "$VERSION" ] || VERSION="$(git rev-parse --short HEAD)"
 
           # --- branch-scoped tag strategy ---
-          BASE="harbor.internal.minhdq.dev/minhdqdev/${{ github.event.repository.name }}"
-          REF="${{ github.ref }}"
+          BASE="harbor.internal.minhdq.dev/minhdqdev/${REPO_NAME}"
           TAGS=()
           if [ "$REF" = "refs/heads/develop" ]; then
             # DEV: dev-<short_sha>  →  ArgoCD latest strategy, regexp:^dev-.*$
@@ -103,15 +117,25 @@ jobs:
         env:
           TAGS: ${{ steps.tags.outputs.tags }}
           VERSION: ${{ steps.tags.outputs.version }}
+          # REF_NAME is attacker-controlled in exactly the same way as `github.ref`
+          # above; the rest are constrained by GitHub but go through env too, so
+          # the "no context interpolation inside run:" rule needs no exceptions
+          # for a reader to check.
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ID: ${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
         run: |
+          set -euo pipefail
           {
             echo "### Image published to Harbor :rocket:"
             echo ""
             echo "| Field | Value |"
             echo "| --- | --- |"
             echo "| **Version** | \`${VERSION}\` |"
-            echo "| **Run** | [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |"
-            echo "| **Ref** | \`${{ github.ref_name }}\` |"
+            echo "| **Run** | [#${RUN_NUMBER}](${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID}) |"
+            echo "| **Ref** | \`${REF_NAME}\` |"
             echo "| **Commit** | \`${GITHUB_SHA:0:7}\` |"
             echo ""
             echo "**Tags pushed:**"
