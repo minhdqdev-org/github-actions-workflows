@@ -1,0 +1,281 @@
+name: PR Check
+
+# Reusable pre-merge gate. Call it from a repo's `pull_request` trigger; it builds
+# and pushes nothing, so it is safe to run on every PR, and it is separate from
+# ci.yml / enterprise-ci.yml on purpose: those run AFTER code lands on a branch,
+# this runs BEFORE.
+#
+# Findings are scoped to the change where that is possible, so a brownfield repo
+# does not start red on day one and a PR is not blamed for what it did not touch:
+#   - secret scan : only the commits the PR adds (base..head), not full history
+#   - SAST        : only findings that are new relative to the PR base commit
+#   - dependencies: whole lockfile, because an advisory is a property of the
+#                   dependency and not of the diff; set dependency_scan_fail=false
+#                   to report without blocking while a backlog is cleared
+#
+# Rule for this file, same as ci.yml: nothing from the `github` or `inputs`
+# contexts may appear inside a `run:` body. `${{ }}` is substituted as raw text
+# before bash parses it, so a branch name or caller-supplied command becomes code.
+# Everything goes through `env:` and is read as an ordinary string.
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        type: string
+        default: '["self-hosted", "minhdqdev-org", "manual"]'
+        description: JSON array of runner labels. Override to target a different runner pool.
+      timeout_minutes:
+        type: number
+        default: 20
+        description: Per-job timeout guard against hung jobs.
+      secret_scan:
+        type: boolean
+        default: true
+        description: gitleaks scan of the commits the PR adds.
+      sast:
+        type: boolean
+        default: true
+        description: Semgrep static analysis, reporting only findings new relative to the PR base.
+      sast_fail:
+        type: boolean
+        default: true
+        description: Fail on new Semgrep findings. Set false for report-only.
+      semgrep_config:
+        type: string
+        default: "p/default"
+        description: Semgrep ruleset. "auto" is unsupported here because it needs telemetry, which is disabled.
+      dependency_scan:
+        type: boolean
+        default: true
+        description: Trivy scan of lockfiles for known vulnerabilities.
+      dependency_scan_fail:
+        type: boolean
+        default: true
+        description: Fail on findings at or above dependency_severities. Set false for report-only.
+      dependency_severities:
+        type: string
+        default: "CRITICAL,HIGH"
+        description: Comma-separated severities that count as findings.
+      trivy_db_repository:
+        type: string
+        default: "ghcr.io/aquasecurity/trivy-db:2"
+        description: Trivy vulnerability DB source.
+      dockerfile_lint:
+        type: boolean
+        default: true
+        description: hadolint the Dockerfile. Skipped silently when the file does not exist.
+      dockerfile:
+        type: string
+        default: "./Dockerfile"
+        description: Path to the Dockerfile relative to the repository root.
+      working_directory:
+        type: string
+        default: "."
+        description: Directory the install, check and test commands run in.
+      install_command:
+        type: string
+        default: ""
+        description: Dependency install, e.g. `uv sync --frozen --extra dev` or `bun install --frozen-lockfile`. Empty skips the checks job.
+      check_command:
+        type: string
+        default: ""
+        description: Lint, type and static checks, e.g. `uv run ruff check src/`. Empty skips.
+      test_command:
+        type: string
+        default: ""
+        description: Test suite. Empty skips. Must not need services the runner does not have.
+      checks_fail:
+        type: boolean
+        default: true
+        description: Fail on check_command / test_command failure. Set false for report-only.
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  GITLEAKS_IMAGE: harbor.internal.minhdq.dev/docker-hub/zricethezav/gitleaks:latest
+  SEMGREP_IMAGE: harbor.internal.minhdq.dev/docker-hub/semgrep/semgrep:latest
+  HADOLINT_IMAGE: harbor.internal.minhdq.dev/docker-hub/hadolint/hadolint:latest
+
+jobs:
+  secret-scan:
+    name: Secret scan
+    if: ${{ inputs.secret_scan }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Log in to Harbor
+        run: echo "$HARBOR_PASSWORD" | docker login harbor.internal.minhdq.dev --username "$HARBOR_USERNAME" --password-stdin
+
+      - name: gitleaks
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          # Only the commits this PR adds. Without a base (a push or a manual run)
+          # fall back to the full history.
+          LOG_OPTS=()
+          if [ -n "$BASE_SHA" ]; then
+            LOG_OPTS=(--log-opts "${BASE_SHA}..HEAD")
+          fi
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            "$GITLEAKS_IMAGE" detect --source=/repo --redact --verbose --exit-code 1 "${LOG_OPTS[@]}"
+
+  sast:
+    name: SAST (Semgrep)
+    if: ${{ inputs.sast }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Log in to Harbor
+        run: echo "$HARBOR_PASSWORD" | docker login harbor.internal.minhdq.dev --username "$HARBOR_USERNAME" --password-stdin
+
+      - name: semgrep scan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SG_CONFIG: ${{ inputs.semgrep_config }}
+          SG_FAIL: ${{ inputs.sast_fail }}
+        run: |
+          set -euo pipefail
+          # --metrics=off: never phone home from an internal runner.
+          ARGS=(scan "--config=$SG_CONFIG" --metrics=off)
+          if [ "$SG_FAIL" = "true" ]; then
+            ARGS+=(--error)
+          fi
+          # Report only what the PR introduces; the pre-existing backlog is not
+          # the author's to fix. Needs the base commit, hence fetch-depth: 0.
+          if [ -n "$BASE_SHA" ]; then
+            ARGS+=("--baseline-commit=$BASE_SHA")
+          fi
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+            "$SEMGREP_IMAGE" semgrep "${ARGS[@]}"
+
+  dependency-scan:
+    name: Dependency scan (Trivy)
+    if: ${{ inputs.dependency_scan }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: trivy fs
+        env:
+          TRIVY_DB_REPOSITORY: ${{ inputs.trivy_db_repository }}
+          SEVERITIES: ${{ inputs.dependency_severities }}
+          SCAN_FAIL: ${{ inputs.dependency_scan_fail }}
+        run: |
+          set -euo pipefail
+          CODE=0
+          if [ "$SCAN_FAIL" = "true" ]; then
+            CODE=1
+          fi
+          # Lockfiles only: manifests and installed trees are skipped so a local
+          # node_modules or .venv is not scanned twice. --ignore-unfixed drops
+          # advisories nobody can act on yet.
+          trivy fs \
+            --scanners vuln \
+            --severity "$SEVERITIES" \
+            --ignore-unfixed \
+            --skip-dirs node_modules,.venv,.git \
+            --exit-code "$CODE" \
+            --format table \
+            .
+
+  dockerfile-lint:
+    name: Dockerfile lint
+    if: ${{ inputs.dockerfile_lint }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Log in to Harbor
+        run: echo "$HARBOR_PASSWORD" | docker login harbor.internal.minhdq.dev --username "$HARBOR_USERNAME" --password-stdin
+
+      - name: hadolint
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$DOCKERFILE" ]; then
+            echo "No Dockerfile at $DOCKERFILE; nothing to lint."
+            exit 0
+          fi
+          # DL3008/DL3018: unpinned apt/apk versions warn but do not fail.
+          docker run --rm -i "$HADOLINT_IMAGE" hadolint \
+            --failure-threshold error --ignore DL3008 --ignore DL3018 - < "$DOCKERFILE"
+
+  checks:
+    name: Checks
+    if: ${{ inputs.install_command != '' && (inputs.check_command != '' || inputs.test_command != '') }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Install
+        env:
+          INSTALL_COMMAND: ${{ inputs.install_command }}
+        run: bash -euo pipefail -c "$INSTALL_COMMAND"
+
+      - name: Check
+        if: ${{ inputs.check_command != '' }}
+        continue-on-error: ${{ !inputs.checks_fail }}
+        env:
+          CHECK_COMMAND: ${{ inputs.check_command }}
+        run: bash -euo pipefail -c "$CHECK_COMMAND"
+
+      - name: Test
+        if: ${{ inputs.test_command != '' }}
+        continue-on-error: ${{ !inputs.checks_fail }}
+        env:
+          TEST_COMMAND: ${{ inputs.test_command }}
+        run: bash -euo pipefail -c "$TEST_COMMAND"
+
+  # One job to point a required status check at, however many of the above a
+  # caller enabled. Skipped jobs (a disabled scan) count as passing.
+  gate:
+    name: PR check
+    if: ${{ always() }}
+    needs: [secret-scan, sast, dependency-scan, dockerfile-lint, checks]
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          echo "Job results: $RESULTS"
+          for r in $RESULTS; do
+            if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
+              echo "::error::PR check failed"
+              exit 1
+            fi
+          done
